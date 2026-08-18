@@ -1,0 +1,4 @@
+// src/hooks/README.md
+// Custom React hooks live here.
+// Convention: useXxx.js
+// Examples: useInvoices.js, useCashFlow.js, useConsent.js

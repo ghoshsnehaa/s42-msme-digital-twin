@@ -1,0 +1,5 @@
+// src/store/README.md
+// Global state management lives here.
+// When state complexity grows, add Zustand stores here.
+// Convention: useXxxStore.js
+// Example: useAuthStore.js, useBusinessStore.js

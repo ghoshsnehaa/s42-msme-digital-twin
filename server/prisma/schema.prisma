@@ -1,0 +1,585 @@
+// ─────────────────────────────────────────────────────────────
+//  prisma/schema.prisma
+//  S42 — Consent-Based MSME Cash-Flow Digital Twin
+//  Database: PostgreSQL
+//
+//  MONETARY VALUES POLICY
+//  ──────────────────────
+//  All monetary fields use BigInt in units of PAISE (₹ × 100).
+//  Rationale: floating-point arithmetic is non-deterministic at
+//  scale and can silently corrupt financial totals. Integer paise
+//  gives exact arithmetic across all layers of the stack.
+//  1 INR = 100 paise.  Example: ₹1,250.75 → 125075 paise.
+//
+//  RISK / DECISION POLICY
+//  ──────────────────────
+//  This schema stores raw financial facts only.
+//  Risk scores, cash-flow forecasts, stress simulations and
+//  working-capital recommendations are computed at application
+//  level by deterministic financial engines.
+//  The AI layer explains those structured outputs in plain
+//  language — it never produces lending decisions.
+//  No lending-decision logic lives in the database.
+// ─────────────────────────────────────────────────────────────
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  ENUMERATIONS
+// ═══════════════════════════════════════════════════════════════
+
+// ── User & access ─────────────────────────────────────────────
+
+/// Platform roles.
+/// LENDER is intentionally absent — lending decisions are never
+/// made by this system.  External parties access data only via
+/// the Consent mechanism, not a separate role.
+enum UserRole {
+  MSME_OWNER
+  ACCOUNTANT /// Can manage books on behalf of an MSME owner
+  ADMIN /// Platform administrator
+}
+
+// ── Business ──────────────────────────────────────────────────
+
+enum BusinessSector {
+  MANUFACTURING
+  TRADING
+  SERVICES
+  AGRICULTURE
+  CONSTRUCTION
+  RETAIL
+  HOSPITALITY
+  HEALTHCARE
+  EDUCATION
+  TECHNOLOGY
+  OTHER
+}
+
+// ── Invoice ───────────────────────────────────────────────────
+
+/// Direction of money flow from the business's perspective.
+enum InvoiceType {
+  RECEIVABLE /// Money owed TO the business by a Customer
+  PAYABLE /// Money owed BY the business to a vendor/supplier
+}
+
+enum InvoiceStatus {
+  DRAFT /// Not yet sent
+  ISSUED /// Sent to counterparty, awaiting payment
+  PARTIALLY_PAID /// Some amount received, balance outstanding
+  PAID /// Fully settled
+  OVERDUE /// Past due date with balance outstanding
+  CANCELLED /// Voided before settlement
+  DISPUTED /// Under dispute, collection paused
+  WRITTEN_OFF /// Receivable deemed uncollectable; non-cash loss
+}
+
+// ── Payment ───────────────────────────────────────────────────
+
+/// Mechanism by which a payment was made or received.
+enum PaymentMethod {
+  BANK_TRANSFER
+  UPI
+  NEFT
+  RTGS
+  IMPS
+  CHEQUE
+  CASH
+  CREDIT_CARD
+  DEBIT_CARD
+  DEMAND_DRAFT
+  OTHER
+}
+
+// ── Transaction ───────────────────────────────────────────────
+
+/// Direction of a cash movement from the business's perspective.
+enum TransactionDirection {
+  INFLOW /// Cash entering the business (receipts, income)
+  OUTFLOW /// Cash leaving the business (payments, expenses)
+}
+
+/// High-level category for classifying transactions.
+/// Used by the forecast engine to project future cash flows.
+enum TransactionCategory {
+  // Inflows
+  INVOICE_RECEIPT /// Payment received against an invoice
+  LOAN_DISBURSEMENT /// Loan proceeds received
+  INVESTMENT_INCOME /// Interest, dividends, capital gains
+  ADVANCE_RECEIVED /// Customer advance before invoice
+  GRANT_SUBSIDY /// Government or donor grants
+  OTHER_INCOME /// Miscellaneous inflow
+
+  // Outflows
+  INVOICE_PAYMENT /// Payment made against a payable invoice
+  SALARY_WAGES /// Staff compensation
+  RENT_LEASE /// Office / warehouse / equipment rent
+  UTILITIES /// Electricity, water, internet, phone
+  RAW_MATERIAL /// Procurement of raw materials
+  LOGISTICS /// Freight, courier, transportation
+  LOAN_REPAYMENT /// EMI or lump-sum loan repayment
+  TAX_PAYMENT /// GST, TDS, income tax, advance tax
+  INSURANCE /// Premiums paid
+  MARKETING /// Advertising, promotions
+  PROFESSIONAL_FEES /// Legal, audit, consulting fees
+  ADVANCE_PAID /// Advance to supplier before invoice
+  OTHER_EXPENSE /// Miscellaneous outflow
+}
+
+// ── Expense ───────────────────────────────────────────────────
+
+/// Frequency at which a recurring expense recurs.
+/// Used by the forecast engine to project future outflows.
+enum ExpenseFrequency {
+  DAILY
+  WEEKLY
+  FORTNIGHTLY
+  MONTHLY
+  QUARTERLY
+  HALF_YEARLY
+  ANNUALLY
+  ONE_TIME
+}
+
+/// Category of a planned expense — mirrors TransactionCategory
+/// outflow categories for consistency.
+enum ExpenseCategory {
+  SALARY_WAGES
+  RENT_LEASE
+  UTILITIES
+  RAW_MATERIAL
+  LOGISTICS
+  LOAN_REPAYMENT
+  TAX_PAYMENT
+  INSURANCE
+  MARKETING
+  PROFESSIONAL_FEES
+  OTHER_EXPENSE
+}
+
+// ── Consent ───────────────────────────────────────────────────
+
+enum ConsentStatus {
+  ACTIVE /// Consent is currently in effect
+  REVOKED /// Explicitly revoked by the business owner
+  EXPIRED /// Past the expiresAt date
+  PENDING /// Requested but not yet confirmed by owner
+}
+
+/// The data source that consent permits access to.
+/// No integration logic lives here — this is a label only.
+enum ConsentDataSource {
+  MANUAL_IMPORT /// CSV / spreadsheet upload
+  BANK_STATEMENT /// Bank account statement (PDF or API)
+  GST_PORTAL /// GST return data (GSTR-1, GSTR-3B)
+  ACCOUNTING_SOFTWARE /// Tally, Zoho Books, QuickBooks, etc.
+  INVOICE_DATA /// Raw invoice exports
+  UPI_STATEMENT /// UPI transaction history
+  OTHER
+}
+
+/// Why consent was granted — purpose-binding for data ethics.
+enum ConsentPurpose {
+  CASH_FLOW_ANALYSIS /// Internal digital-twin engine use
+  WORKING_CAPITAL_REPORT /// Generating working-capital report
+  INVOICE_RISK_ASSESSMENT /// Assessing invoice concentration risk
+  DATA_EXPORT /// Owner-requested data export
+  THIRD_PARTY_REVIEW /// Shared with a named third party
+  OTHER
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  MODELS
+// ═══════════════════════════════════════════════════════════════
+
+// ── User ──────────────────────────────────────────────────────
+
+/// A platform user who can own one or more MSME businesses.
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String
+  phone        String?
+  role         UserRole @default(MSME_OWNER)
+  passwordHash String
+
+  // ── Relations ──
+  businesses      Business[]
+  consentsGranted Consent[]  @relation("ConsentGrantedBy")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("users")
+}
+
+// ── Business ─────────────────────────────────────────────────
+
+/// An MSME business entity.  The central aggregate root.
+/// All financial facts (invoices, payments, transactions,
+/// expenses, customers) belong to a Business.
+model Business {
+  id     String         @id @default(cuid())
+  name   String
+  gstin  String?        @unique /// GST Identification Number (15-char alphanumeric)
+  pan    String?        @unique /// Permanent Account Number (10-char alphanumeric)
+  sector BusinessSector @default(OTHER)
+
+  // ── Address ──
+  addressLine1 String?
+  addressLine2 String?
+  city         String?
+  state        String?
+  pincode      String?
+
+  // ── Contact ──
+  website     String?
+  description String?
+
+  // ── Owner ──
+  ownerId String
+  owner   User   @relation(fields: [ownerId], references: [id])
+
+  // ── Relations ──
+  customers         Customer[]
+  invoices          Invoice[]
+  payments          Payment[]
+  transactions      Transaction[]
+  expenses          Expense[]
+  consents          Consent[]          @relation("ConsentForBusiness")
+  cashFlowSnapshots CashFlowSnapshot[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("businesses")
+}
+
+// ── Customer ─────────────────────────────────────────────────
+
+/// A normalized counterparty (customer or vendor) of a Business.
+///
+/// Replacing the old counterpartyName/counterpartyGstin fields on
+/// Invoice with a proper Customer relation allows:
+///   • Customer concentration risk analysis (revenue per customer)
+///   • Payment behaviour profiling (DSO per customer)
+///   • Repeat-customer identification
+///
+/// A Customer belongs to exactly one Business.
+/// One Business can have many Customers.
+model Customer {
+  id         String   @id @default(cuid())
+  businessId String
+  business   Business @relation(fields: [businessId], references: [id])
+
+  // ── Identity ──
+  name     String
+  gstin    String? /// Customer's GST number if available
+  pan      String? /// Customer's PAN if available
+  industry String? /// Customer's industry sector (free text for now)
+
+  // ── Contact ──
+  contactName  String?
+  contactEmail String?
+  contactPhone String?
+
+  // ── Commercial terms ──
+  /// Standard payment terms in days (e.g., 30, 45, 60).
+  /// Used by the forecast engine to estimate expected receipt dates.
+  paymentTermsDays Int     @default(30)
+  creditLimit      BigInt? /// Optional credit limit in paise
+
+  isActive Boolean @default(true)
+
+  // ── Relations ──
+  invoices Invoice[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("customers")
+}
+
+// ── Invoice ──────────────────────────────────────────────────
+
+/// A commercial invoice — either a receivable (money owed to the
+/// business) or a payable (money owed by the business).
+///
+/// Financial truth:
+///   outstandingPaise = amountPaise + taxPaise - paidPaise
+/// This calculation is performed by the application engine,
+/// never stored as a derived column.
+model Invoice {
+  id            String @id @default(cuid())
+  invoiceNumber String
+
+  // ── Parties ──
+  businessId String
+  business   Business @relation(fields: [businessId], references: [id])
+
+  /// For RECEIVABLE invoices: the Customer this invoice was raised for.
+  /// For PAYABLE invoices: customerID may be null (vendor-side payables
+  /// may not be stored as Customers unless explicitly added).
+  customerId String?
+  customer   Customer? @relation(fields: [customerId], references: [id])
+
+  // ── Classification ──
+  type   InvoiceType
+  status InvoiceStatus @default(DRAFT)
+
+  // ── Financials (all in PAISE — see top-of-file policy) ──
+  amountPaise BigInt /// Pre-tax invoice value
+  taxPaise    BigInt @default(0) /// GST or other applicable tax
+  paidPaise   BigInt @default(0) /// Running total of payments received/made
+
+  // ── Dates ──
+  invoiceDate DateTime
+  dueDate     DateTime
+
+  // ── Metadata ──
+  description String?
+  tags        String[] @default([])
+
+  // ── Relations ──
+  payments Payment[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([businessId, invoiceNumber])
+  @@map("invoices")
+}
+
+// ── Payment ──────────────────────────────────────────────────
+
+/// A single payment event against an Invoice.
+///
+/// Supports partial payments: multiple Payment records can exist
+/// for one Invoice.  The sum of payment.amountPaise should equal
+/// invoice.paidPaise (maintained by the application service layer,
+/// not by a DB constraint).
+///
+/// Payments are the authoritative record of cash received/paid.
+/// They feed into Transaction records for full cash-flow tracking.
+model Payment {
+  id String @id @default(cuid())
+
+  // ── Relations ──
+  businessId String
+  business   Business @relation(fields: [businessId], references: [id])
+
+  invoiceId String
+  invoice   Invoice @relation(fields: [invoiceId], references: [id])
+
+  // ── Financials ──
+  amountPaise BigInt /// Amount of this specific payment in paise
+
+  // ── Details ──
+  paymentDate   DateTime
+  paymentMethod PaymentMethod @default(BANK_TRANSFER)
+  reference     String? /// Bank reference number, UTR, cheque number, etc.
+  notes         String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("payments")
+}
+
+// ── Transaction ──────────────────────────────────────────────
+
+/// An actual cash movement in or out of the business bank account.
+///
+/// Transactions are the primary source of truth for cash-flow
+/// analysis and the digital twin engine.  They may be:
+///   • Automatically created when a Payment is recorded
+///   • Imported from a bank statement
+///   • Entered manually
+///
+/// NOT every transaction links to an invoice — salary payments,
+/// tax payments, rent, etc. are standalone transactions.
+model Transaction {
+  id String @id @default(cuid())
+
+  // ── Business ──
+  businessId String
+  business   Business @relation(fields: [businessId], references: [id])
+
+  // ── Classification ──
+  direction TransactionDirection
+  category  TransactionCategory
+
+  // ── Financials ──
+  amountPaise BigInt /// Always positive; direction indicates flow
+
+  // ── Details ──
+  transactionDate DateTime
+  description     String?
+  reference       String? /// Bank ref, UTR, cheque number, etc.
+
+  /// Where this record came from.
+  /// E.g. "manual", "bank_statement_import", "payment_auto"
+  source String @default("manual")
+
+  // ── Optional link back to the originating payment ──
+  /// Set automatically when a Transaction is created from a Payment.
+  /// Null for standalone transactions (salary, rent, tax, etc.).
+  paymentId String? @unique
+  // payment   Payment? @relation(fields: [paymentId], references: [id])
+  // NOTE: Payment→Transaction back-relation can be added when needed.
+  //       Kept as a nullable foreign key for now to avoid circular deps.
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([businessId, transactionDate])
+  @@index([businessId, direction, category])
+  @@map("transactions")
+}
+
+// ── Expense ──────────────────────────────────────────────────
+
+/// A planned or recurring business expense.
+///
+/// Expense records are used exclusively by the forecast engine to
+/// project future cash outflows.  They are NOT actual cash movements.
+/// When an Expense is paid, a Transaction (OUTFLOW) is created by the
+/// application service — this model is the plan, not the execution.
+model Expense {
+  id String @id @default(cuid())
+
+  // ── Business ──
+  businessId String
+  business   Business @relation(fields: [businessId], references: [id])
+
+  // ── Identity ──
+  name        String /// Human-readable label, e.g. "Office Rent"
+  category    ExpenseCategory
+  description String?
+
+  // ── Financials ──
+  amountPaise BigInt /// Expected amount per occurrence in paise
+
+  // ── Scheduling ──
+  isRecurring Boolean          @default(true)
+  frequency   ExpenseFrequency @default(MONTHLY)
+  /// The next date this expense is due.
+  /// The forecast engine advances this forward after each occurrence.
+  nextDueDate DateTime?
+
+  isActive Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("expenses")
+}
+
+// ── Consent ──────────────────────────────────────────────────
+
+/// Records explicit consent granted by a Business owner for a
+/// specific purpose and data source.
+///
+/// Design principles:
+///   • Generic — does not assume the consumer is a lender
+///   • Purpose-bound — what the data will be used for
+///   • Source-specific — which data source is permitted
+///   • Revocable — owner can revoke at any time
+///
+/// No integration logic lives in this model.
+/// Data source connections are handled by future import services.
+model Consent {
+  id     String        @id @default(cuid())
+  status ConsentStatus @default(PENDING)
+
+  // ── Who granted ──
+  grantedById String
+  grantedBy   User   @relation("ConsentGrantedBy", fields: [grantedById], references: [id])
+
+  // ── Which business ──
+  businessId String
+  business   Business @relation("ConsentForBusiness", fields: [businessId], references: [id])
+
+  // ── What is permitted ──
+  dataSource ConsentDataSource
+  purpose    ConsentPurpose
+  /// Fine-grained scopes within the data source.
+  /// Example: ["invoices", "payments"] or ["all"]
+  scope      String[]          @default(["all"])
+
+  // ── Optional third-party consumer ──
+  /// Identifier of the external party (if any) this consent enables.
+  /// Free-form string — could be an email, org name, API key prefix, etc.
+  /// Null if consent is for internal platform use only.
+  consumerIdentifier String?
+
+  // ── Validity window ──
+  grantedAt DateTime  @default(now())
+  expiresAt DateTime?
+  revokedAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("consents")
+}
+
+// ── CashFlowSnapshot ─────────────────────────────────────────
+
+/// Point-in-time summary of a business's cash position.
+///
+/// ⚠  AUDIT / HISTORY MODEL ONLY.
+/// This is NOT a primary source of financial truth.
+/// The sources of truth are: Transaction, Invoice, Payment, Expense.
+///
+/// Snapshots are created by the application engine after running a
+/// cash-flow calculation.  They are stored for:
+///   • Audit trail — "what did the engine calculate on date X?"
+///   • Performance — avoiding full re-calculation for read-heavy views
+///   • Change detection — comparing successive snapshots
+///
+/// Never write to this table directly from the API layer.
+/// Only the CashFlow engine service should create Snapshots.
+model CashFlowSnapshot {
+  id         String   @id @default(cuid())
+  businessId String
+  business   Business @relation(fields: [businessId], references: [id])
+
+  snapshotDate DateTime
+
+  // ── Balances in PAISE ──
+  openingBalancePaise   BigInt
+  closingBalancePaise   BigInt
+  totalReceivablesPaise BigInt /// Sum of outstanding RECEIVABLE invoices
+  totalPayablesPaise    BigInt /// Sum of outstanding PAYABLE invoices
+
+  // ── Derived metrics ──
+  /// Working capital = total receivables − total payables.
+  /// Stored here as a pre-computed audit value, not as a live column.
+  workingCapitalPaise BigInt
+
+  /// Current ratio stored as integer basis points (ratio × 10 000).
+  /// Avoids storing a decimal.  E.g. ratio 1.25 → 12500 bps.
+  /// Null when payables are zero (division by zero).
+  currentRatioBps Int?
+
+  // ── Provenance ──
+  /// Engine version that produced this snapshot, for reproducibility.
+  engineVersion String @default("0.0.0")
+
+  /// Raw input payload passed to the engine (for re-computation / audit).
+  rawInputJson Json?
+
+  createdAt DateTime @default(now())
+
+  @@index([businessId, snapshotDate])
+  @@map("cash_flow_snapshots")
+}
